@@ -7,7 +7,6 @@
 # University Medicine Essen
 import re
 import struct
-import random
 from pathlib import Path
 import logging
 from typing import IO
@@ -28,6 +27,7 @@ class TwixAnonymizer:
         save_path: str,
         csv_path: str = None,
         meta_only: bool = False,
+        overwrite: bool = False,
     ) -> None:
         """
         Anonymizes TWIX files by replacing sensitive information with placeholders.
@@ -56,6 +56,8 @@ class TwixAnonymizer:
         self.save_path = save_path
         self.csv_path = csv_path
         self.meta_only = meta_only
+        self.overwrite = overwrite
+        self.matches = []
 
     def read_and_anonymize(self) -> None:
         """
@@ -69,31 +71,46 @@ class TwixAnonymizer:
         Returns:
             None
         """
-        with open(self.filename, "rb") as fin:
+        source = Path(self.filename)
+        self.source_name = source.name
+
+        # The output keeps the input's filename.
+        #
+        # This used to be f"{random.randint(0, 10000)}.dat" with no existence
+        # check, which had two consequences: filenames that encode the
+        # acquisition were destroyed, and for a few hundred files drawn from
+        # 10,001 names collisions were a near certainty -- roughly n^2/2N of
+        # them, each silently overwriting another with no error raised.
+        destination = Path(self.save_path, source.name)
+        if destination.exists() and not self.overwrite:
+            logging.warning(
+                f"{destination} already exists, skipping. "
+                f"Pass overwrite=True to replace it."
+            )
+            self.matches = []
+            return
+
+        with open(source, "rb") as fin:
             # we can tell the type of file from the first two uints in the header
             first_uint, second_uint = struct.unpack("II", fin.read(8))
 
             # reset the file pointer before giving to specific function
             fin.seek(0)
 
-            with open(
-                Path(self.save_path, f"{str(random.randint(0, 10000))}.dat"), "wb"
-            ) as fout:
+            with open(destination, "wb") as fout:
                 if first_uint == 0 and second_uint <= 64:
-                    self.filename, self.matches = self.anonymize_twix_vd(
+                    _, self.matches = self.anonymize_twix_vd(
                         fin, fout, meta_only=self.meta_only
                     )
                 else:
-                    self.filename, self.matches = self.anonymize_twix_vb(
+                    _, self.matches = self.anonymize_twix_vb(
                         fin, fout, meta_only=self.meta_only
                     )
 
-                self.write_csv()
+        if self.meta_only:
+            os.remove(destination)
 
-            fout.close()
-
-            if self.meta_only:
-                os.remove(fout.name)
+        self.write_csv()
 
     def write_csv(self) -> None:
         """
@@ -107,21 +124,22 @@ class TwixAnonymizer:
             None
         """
 
-        anonymized_id = Path(self.filename).stem
-        self.matches = {"anonymized_id": anonymized_id, **self.matches}
-        if self.csv_path:
-            self.filename = self.csv_path
-            if Path(self.filename).is_file():
-                df = pd.DataFrame(self.matches, index=[0])
-                df_orig = pd.read_csv(self.csv_path, index_col=0)
-                df = pd.concat([df_orig, df], ignore_index=True)
-                df.to_csv(self.filename, mode="w")
-            else:
-                df = pd.DataFrame(self.matches, index=[0])
-                df.to_csv(self.filename, mode="w")
-        else:
-            df = pd.DataFrame(self.matches, index=[0])
-            df.to_csv(self.filename, mode="w")
+        if not self.matches:
+            return
+
+        # One row per measurement, keyed by the file it came from. The file is
+        # named rather than given a random id, so a row can be traced back.
+        rows = [
+            {"file": getattr(self, "source_name", Path(self.filename).name), **m}
+            for m in self.matches
+        ]
+        df = pd.DataFrame(rows)
+
+        target = self.csv_path or Path(self.filename).with_suffix(".csv")
+        if self.csv_path and Path(self.csv_path).is_file():
+            df_orig = pd.read_csv(self.csv_path, index_col=0)
+            df = pd.concat([df_orig, df], ignore_index=True)
+        df.to_csv(target, mode="w")
 
     @staticmethod
     def _get_date(date_str: str) -> str:
@@ -199,12 +217,26 @@ class TwixAnonymizer:
 
         matches = {}
 
-        frame_of_reference = re.search(
-            r"(<ParamString.\"FrameOfReference\">  { )(\".+\")(  }\n)", header_string
-        ).group(2)
-        exam_date_time = frame_of_reference.split(".")[10]
-        exam_date = exam_date_time[2:8]
-        matches["Exam_date"] = TwixAnonymizer._get_date(exam_date)
+        # This used to index .group(2) and .split(".")[10] with no guards, so a
+        # header lacking FrameOfReference, or carrying a UID with fewer
+        # components, raised AttributeError or IndexError and killed the run
+        # mid-batch. The whitespace was also matched literally ('>  { ') while
+        # every other pattern here uses \s*.
+        exam_date = None
+        frame_match = re.search(
+            r"<ParamString.\"FrameOfReference\">\s*\{\s*(\".+\")\s*\}\n", header_string
+        )
+        if frame_match:
+            # Siemens UID shape: 1.3.12.2.1107.5.2.<n>.<serial>.<n>.<timestamp>...
+            # Read the timestamp by shape rather than a fixed index, so a UID
+            # with a different number of leading components still parses.
+            for part in frame_match.group(1).split("."):
+                digits = part.strip('"')
+                if len(digits) >= 14 and digits.isdigit():
+                    exam_date = digits[2:8]
+                    break
+        if exam_date:
+            matches["Exam_date"] = TwixAnonymizer._get_date(exam_date)
 
         for key, buffer in number_buffer.items():
             match = re.search(buffer, header_string)
@@ -234,20 +266,23 @@ class TwixAnonymizer:
                     header_string,
                 )
 
+        # Unlike the two loops above, this one had no `if match` guard, so a
+        # header without InstitutionAddress raised AttributeError.
         for key, buffer in x_buffer.items():
             match = re.search(buffer, header_string)
-            matches[key] = match.group(3)
-            header_string = re.sub(
-                buffer,
-                lambda match: "".join(
-                    (
-                        match.group(1),
-                        ("x" * (len(match.group(3)))),
-                        match.group(4),
-                    )
-                ),
-                header_string,
-            )
+            if match:
+                matches[key] = match.group(3)
+                header_string = re.sub(
+                    buffer,
+                    lambda match: "".join(
+                        (
+                            match.group(1),
+                            ("x" * (len(match.group(3)))),
+                            match.group(4),
+                        )
+                    ),
+                    header_string,
+                )
 
         # Do not anonymize these buffers, but save them
         for key, buffer in meta_buffer.items():
@@ -255,11 +290,12 @@ class TwixAnonymizer:
             if match:
                 matches[key] = match.group(2)
 
-        header_string = re.sub(
-            r"\"[\d\.]*{0}[\d\.]*\"".format(exam_date),
-            lambda match: re.sub(r"\w", "x", match.group()),
-            header_string,
-        )
+        if exam_date:
+            header_string = re.sub(
+                r"\"[\d\.]*{0}[\d\.]*\"".format(re.escape(exam_date)),
+                lambda match: re.sub(r"\w", "x", match.group()),
+                header_string,
+            )
 
         return header_string, matches
 
@@ -284,6 +320,11 @@ class TwixAnonymizer:
         if not meta_only:
             fout.write(struct.pack("II", twix_id, num_measurements))
 
+        # One entry per measurement. This used to be a single `matches` variable
+        # reassigned each iteration and returned after the loop, so a file with
+        # several measurements logged only the last one.
+        all_matches = []
+
         for i in range(num_measurements):
             fin.seek(8 + 152 * i)
             meas_id, file_id, offset, length, patient_name, protocol_name = (
@@ -300,6 +341,19 @@ class TwixAnonymizer:
             anonymized_header, matches = TwixAnonymizer.anonymize_twix_header(
                 header_string=header_string
             )
+            matches["measurement"] = i
+            all_matches.append(matches)
+
+            # The RAID entry carries its own 64-byte copy of the protocol name,
+            # outside the XProtocol header. It used to be written through
+            # untouched, so a name an operator typed at the console survived
+            # here even after the header copy had been cleaned. The protocol
+            # name is not itself an identifier, so it is not blanked --
+            # identifiers are swept out of it and the label is kept.
+            anon_protocol_name = TwixAnonymizer._sweep_fixed_field(
+                protocol_name,
+                [matches.get("Patient_name"), matches.get("Device_serial")],
+            )
 
             if not meta_only:
                 fout.seek(8 + 152 * i)
@@ -311,7 +365,7 @@ class TwixAnonymizer:
                         offset,
                         length,
                         anon_patient_name,
-                        protocol_name,
+                        anon_protocol_name,
                     )
                 )
 
@@ -321,7 +375,42 @@ class TwixAnonymizer:
                 fout.write(header[-24:])
                 fout.write(fin.read(length - header_size))
 
-        return fout.name, matches
+        return fout.name, all_matches
+
+    @staticmethod
+    def _sweep_fixed_field(raw: bytes, needles: list) -> bytes:
+        """Sweep identifiers out of a fixed-width byte field, keeping its width.
+
+        Used for the 64-byte patient and protocol name fields in a VD/VE/XA
+        RAID entry. The field is null-padded, so the text is swept and the
+        original padding restored to keep the struct exactly 64 bytes.
+
+        Letter boundaries rather than \b: '_' is a word character, so \b would
+        fail between the '_' and the name in 'svs_se_97_DOE' -- the case this
+        exists for -- while still refusing to match a name that is merely the
+        prefix of a longer word.
+        """
+        width = len(raw)
+        text = raw.decode("latin-1")
+        body = text.rstrip("\x00")
+        padding = text[len(body):]
+
+        for needle in needles:
+            if not needle:
+                continue
+            for part in re.split(r"[\^,\s]+", str(needle)):
+                if len(part) < 3:
+                    continue
+                part_re = re.compile(
+                    r"(?<![A-Za-z])" + re.escape(part) + r"(?![A-Za-z])",
+                    re.IGNORECASE,
+                )
+                body = part_re.sub(lambda m: "x" * len(m.group()), body)
+
+        out = (body + padding).encode("latin-1")
+        if len(out) != width:                      # paranoia: width is load-bearing
+            out = out[:width].ljust(width, b"\x00")
+        return out
 
     @staticmethod
     def anonymize_twix_vb(fin: IO, fout: IO, meta_only: bool = False) -> str | dict:
@@ -358,10 +447,16 @@ class TwixAnonymizer:
             fout.write(header[-24:])
             fout.write(fin.read())
 
-        return fout.name, matches
+        # A list for symmetry with the VD path, which has one entry per
+        # measurement. VB files hold a single measurement.
+        matches["measurement"] = 0
+        return fout.name, [matches]
 
 
-def anonymize_twix(input_path: str, save_path: str, meta_only: bool = False):
+def anonymize_twix(
+    input_path: str, save_path: str, meta_only: bool = False,
+    overwrite: bool = False,
+):
     """
     Anonymizes TWIX files located at the given input path and saves the anonymized files at the specified save path.
 
@@ -393,7 +488,9 @@ def anonymize_twix(input_path: str, save_path: str, meta_only: bool = False):
         for filename in tqdm(
             files, desc="Anonymizing files", total=folder_len, unit="files"
         ):
-            anonymizer = TwixAnonymizer(filename, save_path, csv_path, meta_only)
+            anonymizer = TwixAnonymizer(
+                filename, save_path, csv_path, meta_only, overwrite
+            )
             anonymizer.read_and_anonymize()
 
     else:
@@ -401,5 +498,7 @@ def anonymize_twix(input_path: str, save_path: str, meta_only: bool = False):
         csv_path = Path(save_path, f"{Path(input_path).stem}.csv")
         if meta_only:
             logging.info(f"Only saving metadata! Not writing anonymized files.")
-        anonymizer = TwixAnonymizer(input_path, save_path, csv_path, meta_only)
+        anonymizer = TwixAnonymizer(
+            input_path, save_path, csv_path, meta_only, overwrite
+        )
         anonymizer.read_and_anonymize()
