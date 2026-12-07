@@ -27,6 +27,8 @@ class TwixAnonymizer:
         save_path: str,
         csv_path: str = None,
         meta_only: bool = False,
+        keep_non_identifiers: bool = False,
+        in_place: bool = False,
         overwrite: bool = False,
     ) -> None:
         """
@@ -37,6 +39,9 @@ class TwixAnonymizer:
             save_path (str): The directory where the anonymized TWIX file will be saved.
             csv_path (str, optional): The path to the CSV file where the matches will be written. Defaults to None.
             meta_only (bool, optional): If True, only save the metadata, but do not write anonymized file. Defaults to False.
+            keep_non_identifiers (bool, optional): Keep header fields that are not HIPAA Safe Harbor identifiers (patient sex, weight, height, protocol version), and aggregate ages over 89 to 90 instead of removing every age. Date of birth is removed either way. Defaults to False, which removes all of them.
+            in_place (bool, optional): Write to a temporary file beside the input and atomically replace it, instead of writing into save_path. Defaults to False.
+            overwrite (bool, optional): Replace an existing output file of the same name instead of skipping it. Defaults to False.
 
         Attributes:
             filename (str): The path to the TWIX file to be anonymized.
@@ -56,6 +61,8 @@ class TwixAnonymizer:
         self.save_path = save_path
         self.csv_path = csv_path
         self.meta_only = meta_only
+        self.keep_non_identifiers = keep_non_identifiers
+        self.in_place = in_place
         self.overwrite = overwrite
         self.matches = []
 
@@ -80,15 +87,20 @@ class TwixAnonymizer:
         # check, which had two consequences: filenames that encode the
         # acquisition were destroyed, and for a few hundred files drawn from
         # 10,001 names collisions were a near certainty -- roughly n^2/2N of
-        # them, each silently overwriting another with no error raised.
-        destination = Path(self.save_path, source.name)
-        if destination.exists() and not self.overwrite:
-            logging.warning(
-                f"{destination} already exists, skipping. "
-                f"Pass overwrite=True to replace it."
-            )
-            self.matches = []
-            return
+        # them silently overwriting each other with no error.
+        if self.in_place:
+            # Temp file beside the original, so the replace below is an atomic
+            # rename on the same filesystem rather than a copy across devices.
+            destination = source.with_name(source.name + ".anon.tmp")
+        else:
+            destination = Path(self.save_path, source.name)
+            if destination.exists() and not self.overwrite:
+                logging.warning(
+                    f"{destination} already exists, skipping. "
+                    f"Pass overwrite=True to replace it."
+                )
+                self.matches = []
+                return
 
         with open(source, "rb") as fin:
             # we can tell the type of file from the first two uints in the header
@@ -100,15 +112,22 @@ class TwixAnonymizer:
             with open(destination, "wb") as fout:
                 if first_uint == 0 and second_uint <= 64:
                     _, self.matches = self.anonymize_twix_vd(
-                        fin, fout, meta_only=self.meta_only
+                        fin, fout, meta_only=self.meta_only,
+                        keep_non_identifiers=self.keep_non_identifiers,
                     )
                 else:
                     _, self.matches = self.anonymize_twix_vb(
-                        fin, fout, meta_only=self.meta_only
+                        fin, fout, meta_only=self.meta_only,
+                        keep_non_identifiers=self.keep_non_identifiers,
                     )
 
         if self.meta_only:
             os.remove(destination)
+        elif self.in_place:
+            # Replace only after the whole file has been written and closed, so
+            # an interrupted run leaves the original intact and a stray .tmp
+            # behind rather than a half-written original.
+            os.replace(destination, source)
 
         self.write_csv()
 
@@ -135,7 +154,9 @@ class TwixAnonymizer:
         ]
         df = pd.DataFrame(rows)
 
-        target = self.csv_path or Path(self.filename).with_suffix(".csv")
+        target = self.csv_path or (
+            Path(self.filename).with_suffix(".csv")
+        )
         if self.csv_path and Path(self.csv_path).is_file():
             df_orig = pd.read_csv(self.csv_path, index_col=0)
             df = pd.concat([df_orig, df], ignore_index=True)
@@ -161,7 +182,9 @@ class TwixAnonymizer:
         return formatted_date
 
     @staticmethod
-    def anonymize_twix_header(header_string: str) -> str | dict:
+    def anonymize_twix_header(
+        header_string: str, keep_non_identifiers: bool = False
+    ) -> str | dict:
         """
         Anonymizes the header string of a TWIX file by replacing sensitive information with placeholders.
 
@@ -198,14 +221,27 @@ class TwixAnonymizer:
             "InstitutionAddress": r"(<ParamString.\"InstitutionAddress\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*\")(.+)(\"\s*\}\n)",
             "InstitutionName": r"(<ParamString.\"InstitutionName\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*\")(.+)(\"\s*\}\n)",
         }
+        # Date of birth is a Safe Harbor identifier in its own right, so it is
+        # removed whatever the policy.
         zero_buffer = {
+            "Patient_birthday": r"(<ParamString.\"PatientBirthDay\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*\")(\d{8})(\"\s*\}\n)",
+        }
+
+        # None of these is a HIPAA Safe Harbor identifier: sex, weight, height
+        # and the protocol version carry no identity on their own, and they are
+        # often wanted as analysis covariates. Under the default policy they are
+        # removed, matching the tool's original behaviour; with
+        # keep_non_identifiers they are preserved.
+        non_identifier_buffer = {
             "Patient_gender": r"(<ParamLong.\"l?PatientSex\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*)(\d+)(\s*\}\n)",
-            "Patient_age": r"(<ParamDouble.\"flPatientAge\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*<Precision> \d+\s*)(\d+\.\d*)(\s*\}\n)",
             "Patient_weight": r"(<ParamDouble.\"flUsedPatientWeight\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*<Precision> \d+\s*)(\d+\.\d*)(\s*\}\n)",
             "Patient_height": r"(<ParamDouble.\"flPatientHeight\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*<Unit> \"\[mm\]\"\s*<Precision> \d+\s*)(\d+\.\d*)(\s*\}\n)",
-            "Patient_birthday": r"(<ParamString.\"PatientBirthDay\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*\")(\d{8})(\"\s*\}\n)",
             "ulVersion": r"(<ParamLong.\"ulVersion\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*)(\d+)(\s*\}\n)",
         }
+
+        # Age is the one field Safe Harbor treats by value rather than by name:
+        # ages over 89 must be aggregated, ages up to 89 may be kept as-is.
+        age_buffer = r"(<ParamDouble.\"flPatientAge\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*<Precision> \d+\s*)(\d+\.\d*)(\s*\}\n)"
         meta_buffer = {
             "tBodyPartExamined": r"(<ParamString.\"tBodyPartExamined\">\s*\{\s*\")(.+)(\"\s*\}\n)",
             "Sequence": r"(<ParamString.\"SequenceDescription\">\s*\{\s*\")(.+)(\"\s*\}\n)",
@@ -220,18 +256,21 @@ class TwixAnonymizer:
             "TI": r"(<ParamDouble.\"TI\">\s*\{\s*<Precision> \d+\s*)(\d+\.\d*)(\s*\}\n)",
             "flMagneticFieldStrength": r"(<ParamDouble.\"flMagneticFieldStrength\">\s*\{\s*<Precision> \d+\s*)(\d+\.\d*)(\s*\}\n)",
             "PatientPosition": r"(<ParamString.\"PatientPosition\">\s*\{\s*\")(.+)(\"\s*\}\n)",
-            # Free text an operator types at the console. Not an identifier in
-            # itself, so it is not blanket-removed -- but it is a place names
-            # and initials end up, so it is recorded here for inspection and
-            # the value sweeps below clean identifiers out of it.
+            # Free text an operator types at the console. Not a Safe Harbor
+            # identifier in itself, so it is not blanket-removed -- but it is a
+            # place names and initials end up, so it is recorded here for
+            # inspection and the value sweeps below clean identifiers out of it.
             "tProtocolName": r"(<ParamString.\"tProtocolName\">\s*\{\s*\")(.+)(\"\s*\}\n)",
         }
 
         matches = {}
         original_header = header_string
 
-        # This used to index .group(2) and .split(".")[10] with no guards, so a
-        # header lacking FrameOfReference, or carrying a UID with fewer
+        # Capture the values that need sweeping out of free text BEFORE their
+        # own fields are overwritten.
+        #
+        # This block used to index .group(2) and .split(".")[10] with no guards,
+        # so a header lacking FrameOfReference, or carrying a UID with fewer
         # components, raised AttributeError or IndexError and killed the run
         # mid-batch. The whitespace was also matched literally ('>  { ') while
         # every other pattern here uses \s*.
@@ -241,17 +280,19 @@ class TwixAnonymizer:
             r"<ParamString.\"FrameOfReference\">\s*\{\s*(\".+\")\s*\}\n", header_string
         )
         if frame_match:
+            uid_parts = frame_match.group(1).split(".")
             # Siemens UID shape: 1.3.12.2.1107.5.2.<n>.<serial>.<n>.<timestamp>...
-            # Read the timestamp by shape rather than a fixed index, so a UID
-            # with a different number of leading components still parses.
-            for part in frame_match.group(1).split("."):
+            # Read the timestamp from the end rather than a fixed index, so a
+            # UID with a different number of leading components still parses.
+            for part in uid_parts:
                 digits = part.strip('"')
                 if len(digits) >= 14 and digits.isdigit():
                     exam_date = digits[2:8]
                     break
-            uid_parts = frame_match.group(1).split(".")
-            if len(uid_parts) > 8 and uid_parts[8].strip('"').isdigit():
-                device_serial = uid_parts[8].strip('"')
+            if len(uid_parts) > 8:
+                candidate = uid_parts[8].strip('"')
+                if candidate.isdigit():
+                    device_serial = candidate
         if exam_date:
             matches["Exam_date"] = TwixAnonymizer._get_date(exam_date)
 
@@ -314,6 +355,60 @@ class TwixAnonymizer:
                     header_string,
                 )
 
+        # Fields that are not Safe Harbor identifiers.
+        if keep_non_identifiers:
+            for key, buffer in non_identifier_buffer.items():
+                match = re.search(buffer, header_string)
+                if match:
+                    matches[key] = match.group(3)
+        else:
+            for key, buffer in non_identifier_buffer.items():
+                match = re.search(buffer, header_string)
+                if match:
+                    matches[key] = match.group(3)
+                    header_string = re.sub(
+                        buffer,
+                        lambda match: "".join(
+                            (
+                                match.group(1),
+                                re.sub(r"\d", "0", match.group(3)),
+                                match.group(4),
+                            )
+                        ),
+                        header_string,
+                    )
+
+        # Age: Safe Harbor allows ages up to 89 and requires anything above to
+        # be aggregated into a single "90 or older" category. The replacement is
+        # padded to the original width because the header carries byte offsets
+        # and the file size must not change.
+        age_match = re.search(age_buffer, header_string)
+        if age_match:
+            raw_age = age_match.group(3)
+            matches["Patient_age"] = raw_age
+            try:
+                age_value = float(raw_age)
+            except ValueError:
+                age_value = None
+
+            if not keep_non_identifiers:
+                replacement = re.sub(r"\d", "0", raw_age)
+            elif age_value is not None and age_value > 89:
+                replacement = f"90.{'0' * max(len(raw_age) - 3, 1)}"[: len(raw_age)]
+                replacement = replacement.ljust(len(raw_age), "0")
+                matches["Patient_age_aggregated"] = "90+"
+            else:
+                replacement = raw_age
+
+            if replacement != raw_age:
+                header_string = re.sub(
+                    age_buffer,
+                    lambda match: "".join(
+                        (match.group(1), replacement, match.group(4))
+                    ),
+                    header_string,
+                )
+
         # Do not anonymize these buffers, but save them
         for key, buffer in meta_buffer.items():
             match = re.search(buffer, header_string)
@@ -366,43 +461,6 @@ class TwixAnonymizer:
         return header_string, matches
 
     @staticmethod
-    def _sweep_quoted_values(
-        header_string: str, needle: str, fill: str, ignore_case: bool = False
-    ) -> str:
-        """Replace `needle` with same-length `fill` inside quoted values only.
-
-        Sweeping the raw header would be unsafe: XProtocol keywords are plain
-        text in the same stream, so a patient surnamed 'Long' would rewrite
-        every 'ParamLong' into 'Paramxxxx' and corrupt the protocol.
-
-        Replacements are the same length as what they replace, so the header's
-        byte count does not change.
-        """
-        flags = re.IGNORECASE if ignore_case else 0
-        # Letter boundaries, not \b: '_' is a word character, so \b would fail
-        # between the '_' and the name in 'svs_se_97_DOE' -- exactly the case
-        # this sweep exists for. Requiring a non-letter on each side instead
-        # still catches an embedded name while refusing to match a name that is
-        # merely a prefix of a longer word ('ALPHA' inside 'ALPHABET').
-        needle_re = re.compile(
-            r"(?<![A-Za-z])" + re.escape(needle) + r"(?![A-Za-z])", flags
-        )
-
-        def in_quotes(match: re.Match) -> str:
-            inner = needle_re.sub(lambda m: fill * len(m.group()), match.group(1))
-            return f'"{inner}"'
-
-        def in_braces(match: re.Match) -> str:
-            return "{" + re.sub(r'"([^"\n]*)"', in_quotes, match.group(1)) + "}"
-
-        # Anchor on the braces first. Quotes alone are ambiguous here, because
-        # the key name is quoted too: in '<ParamString."tProtocolName">  { "x" }'
-        # a plain quote-pair match pairs the key's closing quote with the
-        # value's opening quote, consumes both and leaves the value untouched.
-        # Inside the braces only values are quoted, so the pairing is sound.
-        return re.sub(r"\{([^{}]*)\}", in_braces, header_string)
-
-    @staticmethod
     def _assert_structure_preserved(before: str, after: str) -> None:
         """Raise if anonymization changed anything structural.
 
@@ -435,7 +493,51 @@ class TwixAnonymizer:
             )
 
     @staticmethod
-    def anonymize_twix_vd(fin: IO, fout: IO, meta_only: bool = False) -> str | dict:
+    def _sweep_quoted_values(
+        header_string: str, needle: str, fill: str, ignore_case: bool = False
+    ) -> str:
+        """Replace `needle` with same-length `fill` inside quoted values only.
+
+        Sweeping the raw header would be unsafe: XProtocol keywords are plain
+        text in the same stream, so a patient surnamed 'Long' would rewrite
+        every 'ParamLong' into 'Paramxxxx' and corrupt the protocol. Only
+        quoted values are touched, and a quoted key name -- the '"PatientID"'
+        in '<ParamString."PatientID">' -- is skipped via the lookaround, so a
+        surname that happens to match a field name cannot break the structure
+        either.
+
+        Replacements are the same length as what they replace, so the header's
+        byte count does not change.
+        """
+        flags = re.IGNORECASE if ignore_case else 0
+        # Letter boundaries, not \b: '_' is a word character, so \b would fail
+        # between the '_' and the name in 'svs_se_97_ALPHA' -- exactly the case
+        # this sweep exists for. Requiring a non-letter on each side instead
+        # still catches an embedded name while refusing to match a name that is
+        # merely a prefix of a longer word ('ALPHA' inside 'ALPHABET').
+        needle_re = re.compile(
+            r"(?<![A-Za-z])" + re.escape(needle) + r"(?![A-Za-z])", flags
+        )
+
+        def in_quotes(match: re.Match) -> str:
+            inner = needle_re.sub(lambda m: fill * len(m.group()), match.group(1))
+            return f'"{inner}"'
+
+        def in_braces(match: re.Match) -> str:
+            return "{" + re.sub(r'"([^"\n]*)"', in_quotes, match.group(1)) + "}"
+
+        # Anchor on the braces first. Quotes alone are ambiguous here, because
+        # the key name is quoted too: in '<ParamString."tProtocolName">  { "x" }'
+        # a plain quote-pair match pairs the key's closing quote with the
+        # value's opening quote, consumes both and leaves the value untouched.
+        # Inside the braces only values are quoted, so the pairing is sound.
+        return re.sub(r"\{([^{}]*)\}", in_braces, header_string)
+
+    @staticmethod
+    def anonymize_twix_vd(
+        fin: IO, fout: IO, meta_only: bool = False,
+        keep_non_identifiers: bool = False,
+    ) -> str | dict:
         """
         Anonymizes a TWIX VD file.
 
@@ -474,7 +576,8 @@ class TwixAnonymizer:
             header_string = header[:-24].decode("latin-1")
 
             anonymized_header, matches = TwixAnonymizer.anonymize_twix_header(
-                header_string=header_string
+                header_string=header_string,
+                keep_non_identifiers=keep_non_identifiers,
             )
             matches["measurement"] = i
             all_matches.append(matches)
@@ -482,9 +585,9 @@ class TwixAnonymizer:
             # The RAID entry carries its own 64-byte copy of the protocol name,
             # outside the XProtocol header. It used to be written through
             # untouched, so a name an operator typed at the console survived
-            # here even after the header copy had been cleaned. The protocol
-            # name is not itself an identifier, so it is not blanked --
-            # identifiers are swept out of it and the label is kept.
+            # here even after the header copy had been swept. The protocol name
+            # is not itself an identifier, so it is not blanked -- identifiers
+            # are swept out of it, the same treatment the header gets.
             anon_protocol_name = TwixAnonymizer._sweep_fixed_field(
                 protocol_name,
                 [matches.get("Patient_name"), matches.get("Device_serial")],
@@ -519,11 +622,6 @@ class TwixAnonymizer:
         Used for the 64-byte patient and protocol name fields in a VD/VE/XA
         RAID entry. The field is null-padded, so the text is swept and the
         original padding restored to keep the struct exactly 64 bytes.
-
-        Letter boundaries rather than \b: '_' is a word character, so \b would
-        fail between the '_' and the name in 'svs_se_97_DOE' -- the case this
-        exists for -- while still refusing to match a name that is merely the
-        prefix of a longer word.
         """
         width = len(raw)
         text = raw.decode("latin-1")
@@ -548,7 +646,10 @@ class TwixAnonymizer:
         return out
 
     @staticmethod
-    def anonymize_twix_vb(fin: IO, fout: IO, meta_only: bool = False) -> str | dict:
+    def anonymize_twix_vb(
+        fin: IO, fout: IO, meta_only: bool = False,
+        keep_non_identifiers: bool = False,
+    ) -> str | dict:
         """
         Anonymizes a TWIX VB file.
 
@@ -573,7 +674,8 @@ class TwixAnonymizer:
         header_string = header[:-24].decode("latin-1")
 
         anonymized_header, matches = TwixAnonymizer.anonymize_twix_header(
-            header_string=header_string
+            header_string=header_string,
+            keep_non_identifiers=keep_non_identifiers,
         )
 
         if not meta_only:
@@ -590,6 +692,7 @@ class TwixAnonymizer:
 
 def anonymize_twix(
     input_path: str, save_path: str, meta_only: bool = False,
+    keep_non_identifiers: bool = False, in_place: bool = False,
     overwrite: bool = False,
 ):
     """
@@ -624,7 +727,8 @@ def anonymize_twix(
             files, desc="Anonymizing files", total=folder_len, unit="files"
         ):
             anonymizer = TwixAnonymizer(
-                filename, save_path, csv_path, meta_only, overwrite
+                filename, save_path, csv_path, meta_only,
+                keep_non_identifiers, in_place, overwrite,
             )
             anonymizer.read_and_anonymize()
 
@@ -634,6 +738,7 @@ def anonymize_twix(
         if meta_only:
             logging.info(f"Only saving metadata! Not writing anonymized files.")
         anonymizer = TwixAnonymizer(
-            input_path, save_path, csv_path, meta_only, overwrite
+            input_path, save_path, csv_path, meta_only,
+            keep_non_identifiers, in_place, overwrite,
         )
         anonymizer.read_and_anonymize()

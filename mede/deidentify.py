@@ -88,6 +88,46 @@ def main():
         required=False,
         default=False,
         action=argparse.BooleanOptionalAction,
+        help="Process MRI raw data (twix format) and anonymize metadata.",
+    )
+    parser.add_argument(
+        "--twix-keep-non-identifiers",
+        required=False,
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help="Keep twix header fields that are not HIPAA Safe Harbor "
+        "identifiers: patient sex, weight, height and the protocol version. "
+        "Ages up to 89 are kept as-is and ages over 89 are aggregated to 90, "
+        "rather than every age being removed. Date of birth is always removed. "
+        "Default is off, which removes all of them.",
+    )
+    parser.add_argument(
+        "--twix-in-place",
+        required=False,
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help="Anonymize twix files in place: write a temporary file beside each "
+        "input and atomically replace it, rather than writing copies into the "
+        "output directory. Halves the disk needed and keeps the original "
+        "filenames. The input files are modified, so keep a backup.",
+    )
+    parser.add_argument(
+        "--twix-overwrite",
+        required=False,
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help="Replace an existing output file of the same name instead of "
+        "skipping it.",
+    )
+    parser.add_argument(
+        "--twix-meta-only",
+        required=False,
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help="Scan twix headers and write the metadata CSV without writing an "
+        "anonymized file. Use this to inspect what would be found first. NOTE: "
+        "the CSV holds the real values read out of the headers, so keep it "
+        "away from the data you intend to share.",
     )
     parser.add_argument(
         "-w",
@@ -186,7 +226,14 @@ def main():
     if args.twix:
         from mede.twix_deidentification import anonymize_twix
 
-        anonymize_twix(_input, args.output)
+        anonymize_twix(
+            _input,
+            args.output,
+            meta_only=args.twix_meta_only,
+            keep_non_identifiers=args.twix_keep_non_identifiers,
+            in_place=args.twix_in_place,
+            overwrite=args.twix_overwrite,
+        )
         _input = _out
 
     if args.text_removal:
