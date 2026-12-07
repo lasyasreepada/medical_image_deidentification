@@ -250,7 +250,28 @@ class TwixAnonymizer:
             "Patient_name": r"(<ParamString.\"t?Patients?Name\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*\")(.+)(\"\s*\}\n)",
             "InstitutionAddress": r"(<ParamString.\"InstitutionAddress\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*\")(.+)(\"\s*\}\n)",
             "InstitutionName": r"(<ParamString.\"InstitutionName\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*\")(.+)(\"\s*\}\n)",
+            # Telephone number: Safe Harbor identifier in its own right.
+            "PhoneNumber": r"(<ParamString.\"\w*PhoneNumber\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*\")(.+)(\"\s*\}\n)",
+            # Operator free text. None of these is a named identifier, so the
+            # value sweeps further down would be the obvious treatment -- but a
+            # sweep can only remove identifiers it already knows about, and the
+            # whole point of a free-text box is that anything can be typed into
+            # it: a referring clinician's name, a relative's phone number, an
+            # MRN for a different patient. There is no way to verify a comment
+            # is identifier-free, so comments are removed outright under both
+            # policies. An empty field (the usual case -- all of these were
+            # empty on the XA60 file this was checked against) has no quoted
+            # value, so the pattern does not match and nothing changes.
+            "CommentsOnThePerformedProcedureStep": r"(<ParamString.\"CommentsOnThePerformedProcedureStep\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*\")(.+)(\"\s*\}\n)",
+            "sComment": r"(<ParamString.\"sComment\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*\")(.+)(\"\s*\}\n)",
+            "tImageComment": r"(<ParamString.\"tImageComment\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*\")(.+)(\"\s*\}\n)",
+            "SequenceImageComment": r"(<ParamString.\"SequenceImageComment\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*\")(.+)(\"\s*\}\n)",
+            "tSequenceImageComment": r"(<ParamString.\"tSequenceImageComment\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*\")(.+)(\"\s*\}\n)",
         }
+
+        # Free text held in a ParamArray rather than a ParamString. StudyComment
+        # is an array on XA60, so no single-field pattern can reach its entries.
+        array_text_fields = ("StudyComment",)
         # Date of birth is a Safe Harbor identifier in its own right, so it is
         # removed whatever the policy.
         zero_buffer = {
@@ -384,6 +405,13 @@ class TwixAnonymizer:
                     ),
                     header_string,
                 )
+
+        for _name in array_text_fields:
+            header_string, _captured = TwixAnonymizer._blank_param_array_strings(
+                header_string, _name
+            )
+            if _captured:
+                matches[_name] = " | ".join(_captured)
 
         # Fields that are not Safe Harbor identifiers.
         if keep_non_identifiers:
@@ -538,6 +566,77 @@ class TwixAnonymizer:
                 f"anonymization altered parameter key names, e.g. {lost[:5]}; "
                 f"a swept value most likely matched a field name"
             )
+
+    @staticmethod
+    def _blank_param_array_strings(header_string: str, name: str) -> tuple:
+        """X-fill every quoted value inside a named ParamArray block.
+
+        A ParamArray is not a ParamString, so none of the single-field patterns
+        can reach its entries. StudyComment on XA60 looks like
+
+            <ParamArray."StudyComment">
+            {
+              <DefaultSize> 1
+              <MaxSize> 50
+              <Default> <ParamString."">{ }
+              { "typed text" }
+            }
+
+        The block's extent is found by matching braces rather than with a
+        regex, because the entries are themselves brace-delimited and nest.
+        Quoted strings are skipped during that scan, so a brace inside a value
+        cannot unbalance it. Only quoted values are rewritten, and element
+        declarations are consumed untouched by the same alternation the value
+        sweeps use, so the array's scaffolding -- <DefaultSize>, <MaxSize>, the
+        <Default> element -- is left exactly as it was.
+
+        Returns the new header and the non-empty values that were blanked.
+        """
+        out = header_string
+        captured = []
+        # Replacements below are the same length as what they replace, so
+        # offsets found up front stay valid as the loop rewrites the string.
+        for decl in re.finditer(
+            r'<ParamArray\."' + re.escape(name) + r'">', header_string
+        ):
+            start = out.find("{", decl.end())
+            if start == -1:
+                continue
+
+            depth, i, end = 0, start, -1
+            while i < len(out):
+                char = out[i]
+                if char == '"':
+                    closing = out.find('"', i + 1)
+                    if closing == -1:
+                        break
+                    i = closing + 1
+                    continue
+                if char == "{":
+                    depth += 1
+                elif char == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = i + 1
+                        break
+                i += 1
+            if end == -1:
+                continue
+
+            def replace(match: re.Match) -> str:
+                if match.group(1) is not None:
+                    return match.group(1)
+                inner = match.group(2)[1:-1]
+                if inner:
+                    captured.append(inner)
+                return '"' + "x" * len(inner) + '"'
+
+            block = re.sub(
+                r'(<\w+\."[^"]*">)|("[^"\n]*")', replace, out[start:end]
+            )
+            out = out[:start] + block + out[end:]
+
+        return out, captured
 
     @staticmethod
     def _sweep_quoted_values(

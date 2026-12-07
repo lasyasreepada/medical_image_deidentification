@@ -571,6 +571,175 @@ class TestUidCoverage(unittest.TestCase):
         self.assertNotIn("1814423086", out)
 
 
+COMMENT_FIELDS = (
+    "CommentsOnThePerformedProcedureStep",
+    "sComment",
+    "tImageComment",
+    "SequenceImageComment",
+    "tSequenceImageComment",
+)
+
+
+class TestFreeTextFields(unittest.TestCase):
+    """Phone number and operator comment boxes, found on real XA60 data.
+
+    All of these were empty on the file this was checked against, so the
+    populated cases below are synthetic -- which is the point of having them.
+    """
+
+    LEAK = "call BRAVO 617-555-0142 re MRN 23147655"
+
+    def test_phone_number_is_removed(self):
+        out, matches = TwixAnonymizer.anonymize_twix_header(
+            header(extra='<ParamString."PhoneNumber">  { "617-555-0142"  }\n')
+        )
+        self.assertNotIn("617-555-0142", out)
+        self.assertEqual(matches["PhoneNumber"], "617-555-0142")
+
+    def test_phone_number_is_removed_when_keeping_non_identifiers(self):
+        """A telephone number is a Safe Harbor identifier under any policy."""
+        out, _ = TwixAnonymizer.anonymize_twix_header(
+            header(extra='<ParamString."PhoneNumber">  { "617-555-0142"  }\n'),
+            keep_non_identifiers=True,
+        )
+        self.assertNotIn("617-555-0142", out)
+
+    def test_every_comment_field_is_removed(self):
+        for field in COMMENT_FIELDS:
+            with self.subTest(field=field):
+                out, matches = TwixAnonymizer.anonymize_twix_header(
+                    header(extra=f'<ParamString."{field}">  {{ "{self.LEAK}"  }}\n')
+                )
+                self.assertNotIn(self.LEAK, out)
+                self.assertNotIn("617-555-0142", out)
+                self.assertEqual(matches[field], self.LEAK)
+
+    def test_comment_field_is_removed_when_keeping_non_identifiers(self):
+        """Free text cannot be verified identifier-free, so it always goes."""
+        for field in COMMENT_FIELDS:
+            with self.subTest(field=field):
+                out, _ = TwixAnonymizer.anonymize_twix_header(
+                    header(extra=f'<ParamString."{field}">  {{ "{self.LEAK}"  }}\n'),
+                    keep_non_identifiers=True,
+                )
+                self.assertNotIn(self.LEAK, out)
+
+    def test_empty_comment_fields_are_left_alone(self):
+        """The usual case on real data: '{ }' with no quoted value at all."""
+        extra = (
+            "".join(f'<ParamString."{f}">{{ }}\n' for f in COMMENT_FIELDS)
+            + '<ParamString."PhoneNumber">{ }\n'
+        )
+        before = header(extra=extra)
+        out, _ = TwixAnonymizer.anonymize_twix_header(before)
+        self.assertEqual(len(out), len(before))
+        for field in COMMENT_FIELDS:
+            self.assertIn(f'<ParamString."{field}">{{ }}\n', out)
+
+    def test_length_preserved(self):
+        before = header(
+            extra=f'<ParamString."tImageComment">  {{ "{self.LEAK}"  }}\n'
+        )
+        out, _ = TwixAnonymizer.anonymize_twix_header(before)
+        self.assertEqual(len(out), len(before))
+
+
+class TestParamArrayFreeText(unittest.TestCase):
+    """StudyComment is a ParamArray, not a ParamString."""
+
+    LEAK = "discussed with Dr CHARLIE"
+
+    def _array(self, *values):
+        entries = (
+            "".join(f'          {{ "{v}" }}\n' for v in values) or "          { }\n"
+        )
+        return (
+            '        <ParamArray."StudyComment">\n'
+            "        {\n"
+            "          <DefaultSize> 1\n"
+            "          <MaxSize> 50\n"
+            '          <Default> <ParamString."">{ }\n'
+            f"{entries}"
+            "        }\n"
+        )
+
+    def test_array_entry_is_blanked(self):
+        out, matches = TwixAnonymizer.anonymize_twix_header(
+            header(extra=self._array(self.LEAK))
+        )
+        self.assertNotIn(self.LEAK, out)
+        self.assertNotIn("CHARLIE", out)
+        self.assertEqual(matches["StudyComment"], self.LEAK)
+
+    def test_every_entry_is_blanked(self):
+        out, matches = TwixAnonymizer.anonymize_twix_header(
+            header(extra=self._array("first note", "second note"))
+        )
+        self.assertNotIn("first note", out)
+        self.assertNotIn("second note", out)
+        self.assertEqual(matches["StudyComment"], "first note | second note")
+
+    def test_array_scaffolding_survives(self):
+        before = header(extra=self._array(self.LEAK))
+        out, _ = TwixAnonymizer.anonymize_twix_header(before)
+        self.assertEqual(len(out), len(before))
+        self.assertIn("<DefaultSize> 1", out)
+        self.assertIn("<MaxSize> 50", out)
+        self.assertIn('<Default> <ParamString."">{ }', out)
+        self.assertIn('<ParamArray."StudyComment">', out)
+
+    def test_empty_array_is_untouched(self):
+        block = self._array()
+        out, matches = TwixAnonymizer.anonymize_twix_header(header(extra=block))
+        self.assertIn(block, out)
+        self.assertNotIn("StudyComment", matches)
+
+    def test_fields_after_the_array_are_untouched(self):
+        """A mis-scanned block extent would eat the rest of the header."""
+        extra = self._array(self.LEAK) + '<ParamString."Keeper">  { "KEEPME"  }\n'
+        out, _ = TwixAnonymizer.anonymize_twix_header(header(extra=extra))
+        self.assertIn('"KEEPME"', out)
+        self.assertIn('"HFS"', out)
+
+    def test_two_copies_of_the_array_are_both_blanked(self):
+        """The protocol is stored twice over, so the array appears twice."""
+        out, _ = TwixAnonymizer.anonymize_twix_header(
+            header(extra=self._array(self.LEAK) + self._array(self.LEAK))
+        )
+        self.assertNotIn(self.LEAK, out)
+
+
+class TestMeasUidIsLeftAlone(unittest.TestCase):
+    """The ParamLong MeasUID is deliberately not touched.
+
+    It is a per-acquisition counter, not a durable identifier, and the same
+    integer is repeated in the fields that cross-reference the measurement --
+    ReferenceUid, lSensMapUID, lChannelMixingUID, ChannelMixingMatrixID,
+    SimuResultID. Zeroing MeasUID alone would leave the value recoverable from
+    any of those while breaking the cross-reference for anything that resolves
+    a sensitivity map by matching them. Do all of them or none; none is the
+    choice here. This test pins it so it is not reversed by accident.
+
+    A MeasUID stored as a quoted ParamString is still cleared, by the existing
+    field list -- that behaviour predates this and is left as it was.
+    """
+
+    def test_param_long_meas_uid_survives(self):
+        out, _ = TwixAnonymizer.anonymize_twix_header(
+            header(extra='<ParamLong."MeasUID">{ 372 }\n')
+        )
+        self.assertIn('<ParamLong."MeasUID">{ 372 }\n', out)
+
+    def test_cross_reference_fields_survive(self):
+        extra = (
+            '<ParamLong."ReferenceUid">{ 372 }\n'
+            '<ParamLong."lSensMapUID">{ 372 }\n'
+            '<ParamLong."lChannelMixingUID">{ 372 }\n'
+        )
+        out, _ = TwixAnonymizer.anonymize_twix_header(header(extra=extra))
+        self.assertEqual(out.count("{ 372 }"), 3)
+
+
 class TestStructureGuard(unittest.TestCase):
     """The guard that refuses to return a structurally altered header."""
 
