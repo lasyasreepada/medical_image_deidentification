@@ -201,9 +201,8 @@ class TwixAnonymizer:
             "Patient_id": r"(<ParamString.\"PatientID\">\s*\{\s*\")(.+)(\"\s*\}\n)",
             "Device_serial": r"(<ParamString.\"DeviceSerialNumber\">\s*\{\s*\")(.+)(\"\s*\}\n)",
             "Exam_memory_uid": r"(<ParamString.\"ExamMemoryUID\">\s*\{\s*\")(.+)(\"\s*\}\n)",
-            "PatientLOID": r"(<ParamString.\"PatientLOID\">\s*\{\s*\")(.+)(\"\s*\}\n)",
-            "StudyLOID": r"(<ParamString.\"StudyLOID\">\s*\{\s*\")(.+)(\"\s*\}\n)",
-            "SeriesLOID": r"(<ParamString.\"SeriesLOID\">\s*\{\s*\")(.+)(\"\s*\}\n)",
+            # LOID/UID fields are generated below, because Siemens spells them
+            # inconsistently and there are more of them than this list had.
             "Study": r"(<ParamString.\"Study\">\s*\{\s*\")(.+)(\"\s*\}\n)",
             "FrameOfReference": r"(<ParamString.\"FrameOfReference\">\s*\{\s*\")(.+)(\"\s*\}\n)",
             "Patient": r"(<ParamString.\"Patient\">\s*\{\s*\")(.+)(\"\s*\}\n)",
@@ -216,6 +215,37 @@ class TwixAnonymizer:
             "tReferenceImage1": r"(<ParamString.\"tReferenceImage1\">\s*\{\s*\")(.+)(\"\s*\}\n)",
             "tReferenceImage2": r"(<ParamString.\"tReferenceImage2\">\s*\{\s*\")(.+)(\"\s*\}\n)",
         }
+
+        # Study- and institution-scoped unique identifiers -- the Safe Harbor
+        # "any other unique identifying number, characteristic, or code"
+        # category. Two reasons these are generated rather than listed:
+        #
+        # Siemens spells them inconsistently, and inconsistently within a
+        # single header: an XA60 header carries both StudyLOID and StudyLoid,
+        # so the key is matched case-insensitively.
+        #
+        # Some carry neither the scanner serial nor a date, so the value sweeps
+        # further down cannot reach them. On real XA60 data StudyInstanceUID
+        # held a full study UID issued by the hospital's record system,
+        # untouched by everything else here.
+        for _uid_field in (
+            "PatientLOID",
+            "StudyLOID",
+            "SeriesLOID",
+            "DefaultSeriesLoid",
+            "StudyInstanceUID",
+            "SeriesInstanceUID",
+            "SOPInstanceUID",
+            "ReferencedSOPInstanceUID",
+            "tCurrentMppsLoid",
+            "ParentLoid",
+            "ParentUid",
+        ):
+            number_buffer[_uid_field] = (
+                r"(<ParamString.\"(?i:"
+                + _uid_field
+                + r")\">\s*\{\s*\")(.+)(\"\s*\}\n)"
+            )
         x_buffer = {
             "Patient_name": r"(<ParamString.\"t?Patients?Name\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*\")(.+)(\"\s*\}\n)",
             "InstitutionAddress": r"(<ParamString.\"InstitutionAddress\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*\")(.+)(\"\s*\}\n)",
@@ -442,6 +472,23 @@ class TwixAnonymizer:
                 header_string, device_serial, "0"
             )
 
+        # Clearing a UID field only cleans the XProtocol copy. The same UID is
+        # repeated in the ASCCONV blocks, and those use a different syntax, so
+        # the field patterns above never see them. On real XA60 data the study
+        # UID issued by the hospital record system survived in four ASCCONV
+        # copies after its own fields had been zeroed. So every UID captured
+        # above is also swept as a value, wherever else it appears.
+        for key, value in list(matches.items()):
+            if not isinstance(value, str) or len(value) < 8:
+                continue
+            if key not in number_buffer:
+                continue
+            if set(value) <= {"0", ".", "x"}:      # already blank
+                continue
+            header_string = TwixAnonymizer._sweep_quoted_values(
+                header_string, value, "0"
+            )
+
         # Sweep each name component separately: the header spells the name in
         # several ways ('DOE^JANE', 'DOE JANE', sometimes just the surname), so
         # matching the whole string as one unit misses most of them.
@@ -519,19 +566,31 @@ class TwixAnonymizer:
             r"(?<![A-Za-z])" + re.escape(needle) + r"(?![A-Za-z])", flags
         )
 
-        def in_quotes(match: re.Match) -> str:
-            inner = needle_re.sub(lambda m: fill * len(m.group()), match.group(1))
+        def replace(match: re.Match) -> str:
+            # Branch 1: an XProtocol element declaration such as
+            # '<ParamString."PatientID">'. It is matched so that it is CONSUMED
+            # and returned untouched, and that is what makes the quote pairing
+            # sound. The key name is quoted too, so a plain quote-pair scan
+            # pairs the key's closing quote with the value's opening quote,
+            # consumes both, and silently leaves the value alone. Taking the
+            # declaration as a unit first means the next quote seen really does
+            # open a value.
+            if match.group(1) is not None:
+                return match.group(1)
+            inner = needle_re.sub(
+                lambda m: fill * len(m.group()), match.group(2)[1:-1]
+            )
             return f'"{inner}"'
 
-        def in_braces(match: re.Match) -> str:
-            return "{" + re.sub(r'"([^"\n]*)"', in_quotes, match.group(1)) + "}"
-
-        # Anchor on the braces first. Quotes alone are ambiguous here, because
-        # the key name is quoted too: in '<ParamString."tProtocolName">  { "x" }'
-        # a plain quote-pair match pairs the key's closing quote with the
-        # value's opening quote, consumes both and leaves the value untouched.
-        # Inside the braces only values are quoted, so the pairing is sound.
-        return re.sub(r"\{([^{}]*)\}", in_braces, header_string)
+        # A twix header holds the protocol twice over, in two different
+        # syntaxes, interleaved: the XProtocol tree
+        # ('<ParamString."key">  { "value" }') and one or more ASCCONV/MeasYaps
+        # blocks ('key = "value"'). Sweeping only inside braces reaches the
+        # first and misses the second entirely -- on real XA60 data that left
+        # the scanner serial intact inside the ASCCONV copies of
+        # tReferenceImage0/1/2. Matching quoted strings directly, with
+        # declarations consumed first, covers both.
+        return re.sub(r'(<\w+\."[^"]*">)|("[^"\n]*")', replace, header_string)
 
     @staticmethod
     def anonymize_twix_vd(

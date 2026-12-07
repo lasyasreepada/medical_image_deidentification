@@ -503,6 +503,74 @@ class TestSweepDoesNotCorruptProtocol(unittest.TestCase):
         self.assertIn('"svs_se_97_xxxxx"', out)
 
 
+class TestAsccconvSection(unittest.TestCase):
+    """A twix header repeats the protocol in ASCCONV syntax: key = "value".
+
+    These cases come from real XA60 data, where sweeping only inside braces
+    reached the XProtocol tree and left the scanner serial intact in the
+    ASCCONV copies of tReferenceImage0/1/2.
+    """
+
+    ASCCONV = (
+        "### ASCCONV BEGIN object=MrProtDataImpl@MrProtocolData ###\n"
+        'tProtocolName\t = \t"svs_se_30_ALPHA"\n'
+        'tReferenceImage0\t = \t"1.3.12.2.1107.5.2.19.' + SERIAL + '.300000260723"\n'
+        'tSequenceFileName\t = \t"%SiemensSeq%\\svs_se"\n'
+        "### ASCCONV END ###\n"
+    )
+
+    def test_serial_swept_from_asccconv_reference_uid(self):
+        out, _ = TwixAnonymizer.anonymize_twix_header(header(extra=self.ASCCONV))
+        self.assertNotIn(SERIAL, out)
+
+    def test_name_swept_from_asccconv_protocol_name(self):
+        out, _ = TwixAnonymizer.anonymize_twix_header(header(extra=self.ASCCONV))
+        self.assertNotIn("ALPHA", out)
+        self.assertIn("svs_se_30", out)
+
+    def test_asccconv_structure_intact(self):
+        original = header(extra=self.ASCCONV)
+        out, _ = TwixAnonymizer.anonymize_twix_header(original)
+        self.assertEqual(len(out), len(original))
+        self.assertIn("### ASCCONV BEGIN", out)
+        self.assertIn("### ASCCONV END ###", out)
+        self.assertIn("tReferenceImage0", out)
+        self.assertIn("%SiemensSeq%", out)
+
+
+class TestUidCoverage(unittest.TestCase):
+    """UID fields found on real XA60 data that earlier versions missed."""
+
+    STUDY_UID = "1.2.840.114350.2.362.2.798268.2.1814423086.1"
+
+    def test_case_variant_key_is_matched(self):
+        """An XA60 header carries both StudyLOID and StudyLoid."""
+        out, _ = TwixAnonymizer.anonymize_twix_header(
+            header(extra=f'<ParamString."StudyLoid">  {{ "{self.STUDY_UID}"  }}\n')
+        )
+        self.assertNotIn(self.STUDY_UID, out)
+
+    def test_study_instance_uid_is_cleared(self):
+        out, _ = TwixAnonymizer.anonymize_twix_header(
+            header(
+                extra=f'<ParamString."StudyInstanceUID">  {{ "{self.STUDY_UID}"  }}\n'
+            )
+        )
+        self.assertNotIn(self.STUDY_UID, out)
+
+    def test_uid_swept_from_a_second_copy_elsewhere(self):
+        """Clearing the field is not enough: the UID repeats in ASCCONV."""
+        extra = (
+            f'<ParamString."StudyInstanceUID">  {{ "{self.STUDY_UID}"  }}\n'
+            "### ASCCONV BEGIN ###\n"
+            f'tStudyUid\t = \t"{self.STUDY_UID}"\n'
+            "### ASCCONV END ###\n"
+        )
+        out, _ = TwixAnonymizer.anonymize_twix_header(header(extra=extra))
+        self.assertNotIn(self.STUDY_UID, out)
+        self.assertNotIn("1814423086", out)
+
+
 class TestStructureGuard(unittest.TestCase):
     """The guard that refuses to return a structurally altered header."""
 
