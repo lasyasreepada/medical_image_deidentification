@@ -118,7 +118,17 @@ class TestDeidentifyCLI(unittest.TestCase):
         skullstrip_instance.assert_called_once_with("output_dir")
         deface_instance.assert_called_once_with("output_dir")
 
-        anonymize_twix.assert_called_once_with("output_dir", "output_dir")
+        # The twix options all default to off, so a bare --twix behaves exactly
+        # as before: anonymized copies written into the output directory, with
+        # every removable field removed.
+        anonymize_twix.assert_called_once_with(
+            "output_dir",
+            "output_dir",
+            meta_only=False,
+            keep_non_identifiers=False,
+            in_place=False,
+            overwrite=False,
+        )
 
         text_cls.assert_called_once_with(
             output_path="output_dir", verbose=True, interactive=False
