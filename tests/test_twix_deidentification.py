@@ -25,6 +25,7 @@ NAME = "ALPHA^ANNE^B^^"
 MRN = "23147655"
 DOB = "19800813"
 FRAME_UID = f"1.3.12.2.1107.5.2.19.{SERIAL}.1.20231013075617939.0.0.0"
+REF_UID = f"1.3.12.2.1107.5.2.19.{SERIAL}.1.20231013075601234.0.0.1"
 
 
 def header(age="37.000000", extra="", omit=()):
@@ -38,6 +39,8 @@ def header(age="37.000000", extra="", omit=()):
         "PatientWeight": '<ParamDouble."flUsedPatientWeight">  { <Precision> 6  81.647003  }\n',
         "DeviceSerialNumber": f'<ParamString."DeviceSerialNumber">  {{ "{SERIAL}"  }}\n',
         "FrameOfReference": f'<ParamString."FrameOfReference">  {{ "{FRAME_UID}"  }}\n',
+        "tReferenceImage0": f'<ParamString."tReferenceImage0">  {{ "{REF_UID}"  }}\n',
+        "tProtocolName": '<ParamString."tProtocolName">  { "svs_se_97_ALPHA"  }\n',
         "InstitutionName": '<ParamString."InstitutionName">  { "Some Hospital"  }\n',
         "InstitutionAddress": '<ParamString."InstitutionAddress">  { "1 Road, Town 02115"  }\n',
         "TR": '<ParamDouble."TR">  { <Precision> 6  1700.000000  }\n',
@@ -309,6 +312,110 @@ class TestAuditCsv(unittest.TestCase):
         self.assertEqual(
             sorted(rows["file"].tolist()), ["scan_one.dat", "scan_two.dat"]
         )
+
+
+class TestIdentifiersRemoved(unittest.TestCase):
+
+    def setUp(self):
+        self.out, self.matches = TwixAnonymizer.anonymize_twix_header(header())
+
+    def test_name_gone(self):
+        self.assertNotIn("ALPHA", self.out)
+        self.assertNotIn("ANNE", self.out)
+
+    def test_name_gone_from_protocol_name_free_text(self):
+        """An operator typed the surname into tProtocolName."""
+        self.assertIn('"svs_se_97_xxxxx"', self.out)
+
+    def test_mrn_gone(self):
+        self.assertNotIn(MRN, self.out)
+
+    def test_dob_gone(self):
+        self.assertNotIn(DOB, self.out)
+
+    def test_device_serial_gone_from_its_own_field(self):
+        self.assertNotIn(f'"{SERIAL}"', self.out)
+
+    def test_device_serial_gone_from_reference_image_uid(self):
+        """The serial is a component of every Siemens-generated UID."""
+        self.assertNotIn(SERIAL, self.out)
+
+    def test_institution_gone(self):
+        self.assertNotIn("Some Hospital", self.out)
+        self.assertNotIn("02115", self.out)
+
+    def test_exam_date_gone(self):
+        self.assertNotIn("20231013", self.out)
+
+    def test_acquisition_parameters_untouched(self):
+        self.assertIn("1700.000000", self.out)
+
+
+class TestSweepDoesNotCorruptProtocol(unittest.TestCase):
+    """A surname that collides with XProtocol syntax must not break the header."""
+
+    def test_surname_matching_a_keyword(self):
+        for surname in ("LONG", "STRING", "PARAM", "PRECISION", "UNIT"):
+            original = header().replace(NAME, f"{surname}^ANNE^^^")
+            out, _ = TwixAnonymizer.anonymize_twix_header(original)
+            self.assertEqual(len(out), len(original), surname)
+            self.assertIn("<ParamLong.", out, f"{surname} corrupted ParamLong")
+            self.assertIn("<ParamString.", out, f"{surname} corrupted ParamString")
+            self.assertIn("<ParamDouble.", out, f"{surname} corrupted ParamDouble")
+            self.assertIn("<Precision>", out, f"{surname} corrupted Precision")
+            self.assertNotIn(f"{surname}^", out, f"{surname} not removed")
+
+    def test_surname_matching_a_field_name(self):
+        original = header().replace(NAME, "PATIENT^ANNE^^^")
+        out, _ = TwixAnonymizer.anonymize_twix_header(original)
+        self.assertEqual(len(out), len(original))
+        self.assertIn('"PatientID"', out)
+        self.assertIn('"tProtocolName"', out)
+
+    def test_key_names_all_survive(self):
+        import re as _re
+
+        original = header()
+        out, _ = TwixAnonymizer.anonymize_twix_header(original)
+        key_re = _re.compile(r'<Param\w+\."([^"]+)"')
+        self.assertEqual(
+            sorted(key_re.findall(original)), sorted(key_re.findall(out))
+        )
+
+    def test_name_prefix_of_longer_word_not_swept(self):
+        """'ALPHA' must not be clipped out of 'ALPHABETIC'."""
+        original = header(
+            extra='<ParamString."tBodyPartExamined">  { "ALPHABETIC"  }\n'
+        )
+        out, _ = TwixAnonymizer.anonymize_twix_header(original)
+        self.assertIn("ALPHABETIC", out)
+        self.assertNotIn("ALPHA^", out)
+
+
+class TestStructureGuard(unittest.TestCase):
+    """The guard that refuses to return a structurally altered header."""
+
+    def test_length_change_is_rejected(self):
+        with self.assertRaises(ValueError) as ctx:
+            TwixAnonymizer._assert_structure_preserved("abc", "abcd")
+        self.assertIn("length", str(ctx.exception))
+
+    def test_brace_loss_is_rejected(self):
+        with self.assertRaises(ValueError) as ctx:
+            TwixAnonymizer._assert_structure_preserved("{ab}", "(ab)")
+        self.assertIn("structure", str(ctx.exception))
+
+    def test_key_name_damage_is_rejected(self):
+        good = '<ParamString."PatientID">  { "1"  }\n'
+        bad = '<ParamString."xxxxxxxxx">  { "1"  }\n'
+        with self.assertRaises(ValueError) as ctx:
+            TwixAnonymizer._assert_structure_preserved(good, bad)
+        self.assertIn("key names", str(ctx.exception))
+
+    def test_value_change_alone_is_accepted(self):
+        good = '<ParamString."PatientID">  { "12345678"  }\n'
+        anon = '<ParamString."PatientID">  { "00000000"  }\n'
+        TwixAnonymizer._assert_structure_preserved(good, anon)
 
 
 if __name__ == "__main__":

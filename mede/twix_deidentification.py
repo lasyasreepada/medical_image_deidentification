@@ -185,6 +185,13 @@ class TwixAnonymizer:
             "FrameOfReference": r"(<ParamString.\"FrameOfReference\">\s*\{\s*\")(.+)(\"\s*\}\n)",
             "Patient": r"(<ParamString.\"Patient\">\s*\{\s*\")(.+)(\"\s*\}\n)",
             "MeasUID": r"(<ParamString.\"MeasUID\">\s*\{\s*\")(.+)(\"\s*\}\n)",
+            # Localizer image UIDs. Siemens-generated UIDs embed the scanner
+            # serial number and the acquisition timestamp as components, so
+            # these carry a device identifier and a date even though neither is
+            # named here.
+            "tReferenceImage0": r"(<ParamString.\"tReferenceImage0\">\s*\{\s*\")(.+)(\"\s*\}\n)",
+            "tReferenceImage1": r"(<ParamString.\"tReferenceImage1\">\s*\{\s*\")(.+)(\"\s*\}\n)",
+            "tReferenceImage2": r"(<ParamString.\"tReferenceImage2\">\s*\{\s*\")(.+)(\"\s*\}\n)",
         }
         x_buffer = {
             "Patient_name": r"(<ParamString.\"t?Patients?Name\">\s*\{(\s*<Visible>\s*\"true\"\s*)?\s*\")(.+)(\"\s*\}\n)",
@@ -213,9 +220,15 @@ class TwixAnonymizer:
             "TI": r"(<ParamDouble.\"TI\">\s*\{\s*<Precision> \d+\s*)(\d+\.\d*)(\s*\}\n)",
             "flMagneticFieldStrength": r"(<ParamDouble.\"flMagneticFieldStrength\">\s*\{\s*<Precision> \d+\s*)(\d+\.\d*)(\s*\}\n)",
             "PatientPosition": r"(<ParamString.\"PatientPosition\">\s*\{\s*\")(.+)(\"\s*\}\n)",
+            # Free text an operator types at the console. Not an identifier in
+            # itself, so it is not blanket-removed -- but it is a place names
+            # and initials end up, so it is recorded here for inspection and
+            # the value sweeps below clean identifiers out of it.
+            "tProtocolName": r"(<ParamString.\"tProtocolName\">\s*\{\s*\")(.+)(\"\s*\}\n)",
         }
 
         matches = {}
+        original_header = header_string
 
         # This used to index .group(2) and .split(".")[10] with no guards, so a
         # header lacking FrameOfReference, or carrying a UID with fewer
@@ -223,6 +236,7 @@ class TwixAnonymizer:
         # mid-batch. The whitespace was also matched literally ('>  { ') while
         # every other pattern here uses \s*.
         exam_date = None
+        device_serial = None
         frame_match = re.search(
             r"<ParamString.\"FrameOfReference\">\s*\{\s*(\".+\")\s*\}\n", header_string
         )
@@ -235,8 +249,24 @@ class TwixAnonymizer:
                 if len(digits) >= 14 and digits.isdigit():
                     exam_date = digits[2:8]
                     break
+            uid_parts = frame_match.group(1).split(".")
+            if len(uid_parts) > 8 and uid_parts[8].strip('"').isdigit():
+                device_serial = uid_parts[8].strip('"')
         if exam_date:
             matches["Exam_date"] = TwixAnonymizer._get_date(exam_date)
+
+        serial_match = re.search(
+            r"<ParamString.\"DeviceSerialNumber\">\s*\{\s*\"(.+)\"\s*\}\n",
+            header_string,
+        )
+        if serial_match:
+            device_serial = serial_match.group(1).strip()
+
+        name_match = re.search(
+            r"<ParamString.\"t?Patients?Name\">\s*\{(?:\s*<Visible>\s*\"true\"\s*)?\s*\"(.+)\"\s*\}\n",
+            header_string,
+        )
+        patient_name = name_match.group(1) if name_match else None
 
         for key, buffer in number_buffer.items():
             match = re.search(buffer, header_string)
@@ -290,6 +320,20 @@ class TwixAnonymizer:
             if match:
                 matches[key] = match.group(2)
 
+        # ------------------------------------------------------------------
+        # Value sweeps.
+        #
+        # Removing a named field only cleans the copy stored under that name. An
+        # identifier can also be a *component* of another value: a Siemens UID
+        # is built as 1.3.12.2.1107.5.2.<n>.<serial>.<n>.<timestamp>..., so the
+        # scanner serial and the acquisition date sit inside every UID the
+        # scanner generates. Names and initials likewise end up typed into free
+        # text such as tProtocolName. No field list can cover that, so each
+        # captured value is swept out of the header wherever it appears.
+        #
+        # Every replacement is the same length as what it replaces, because the
+        # header's byte offsets must stay valid.
+        # ------------------------------------------------------------------
         if exam_date:
             header_string = re.sub(
                 r"\"[\d\.]*{0}[\d\.]*\"".format(re.escape(exam_date)),
@@ -297,7 +341,98 @@ class TwixAnonymizer:
                 header_string,
             )
 
+        if device_serial and len(device_serial) >= 3:
+            matches["Device_serial_swept"] = device_serial
+            header_string = TwixAnonymizer._sweep_quoted_values(
+                header_string, device_serial, "0"
+            )
+
+        # Sweep each name component separately: the header spells the name in
+        # several ways ('DOE^JANE', 'DOE JANE', sometimes just the surname), so
+        # matching the whole string as one unit misses most of them.
+        if patient_name:
+            parts = [p for p in re.split(r"[\^,\s]+", patient_name) if len(p) >= 3]
+            for part in sorted(set(parts), key=len, reverse=True):
+                header_string = TwixAnonymizer._sweep_quoted_values(
+                    header_string, part, "x", ignore_case=True
+                )
+
+        # Refuse to hand back a header whose structure moved. The sweeps edit
+        # text in a stream that also contains the XProtocol syntax itself, so a
+        # bad edit would corrupt the protocol rather than just lose a value.
+        # Failing loudly here is far better than writing an unreadable file.
+        TwixAnonymizer._assert_structure_preserved(original_header, header_string)
+
         return header_string, matches
+
+    @staticmethod
+    def _sweep_quoted_values(
+        header_string: str, needle: str, fill: str, ignore_case: bool = False
+    ) -> str:
+        """Replace `needle` with same-length `fill` inside quoted values only.
+
+        Sweeping the raw header would be unsafe: XProtocol keywords are plain
+        text in the same stream, so a patient surnamed 'Long' would rewrite
+        every 'ParamLong' into 'Paramxxxx' and corrupt the protocol.
+
+        Replacements are the same length as what they replace, so the header's
+        byte count does not change.
+        """
+        flags = re.IGNORECASE if ignore_case else 0
+        # Letter boundaries, not \b: '_' is a word character, so \b would fail
+        # between the '_' and the name in 'svs_se_97_DOE' -- exactly the case
+        # this sweep exists for. Requiring a non-letter on each side instead
+        # still catches an embedded name while refusing to match a name that is
+        # merely a prefix of a longer word ('ALPHA' inside 'ALPHABET').
+        needle_re = re.compile(
+            r"(?<![A-Za-z])" + re.escape(needle) + r"(?![A-Za-z])", flags
+        )
+
+        def in_quotes(match: re.Match) -> str:
+            inner = needle_re.sub(lambda m: fill * len(m.group()), match.group(1))
+            return f'"{inner}"'
+
+        def in_braces(match: re.Match) -> str:
+            return "{" + re.sub(r'"([^"\n]*)"', in_quotes, match.group(1)) + "}"
+
+        # Anchor on the braces first. Quotes alone are ambiguous here, because
+        # the key name is quoted too: in '<ParamString."tProtocolName">  { "x" }'
+        # a plain quote-pair match pairs the key's closing quote with the
+        # value's opening quote, consumes both and leaves the value untouched.
+        # Inside the braces only values are quoted, so the pairing is sound.
+        return re.sub(r"\{([^{}]*)\}", in_braces, header_string)
+
+    @staticmethod
+    def _assert_structure_preserved(before: str, after: str) -> None:
+        """Raise if anonymization changed anything structural.
+
+        Checks the byte length, the brace balance, the number of parameter
+        tokens, and the exact set of parameter key names. Values are expected to
+        differ; none of these may.
+        """
+        if len(before) != len(after):
+            raise ValueError(
+                f"anonymization changed the header length "
+                f"({len(before)} -> {len(after)}); the file's byte offsets "
+                f"would no longer be valid"
+            )
+
+        for token in ("{", "}", "<Param", ">"):
+            if before.count(token) != after.count(token):
+                raise ValueError(
+                    f"anonymization changed the XProtocol structure: count of "
+                    f"{token!r} went {before.count(token)} -> {after.count(token)}"
+                )
+
+        key_re = re.compile(r"<Param\w+\.\"([^\"]+)\"")
+        keys_before = sorted(key_re.findall(before))
+        keys_after = sorted(key_re.findall(after))
+        if keys_before != keys_after:
+            lost = sorted(set(keys_before) - set(keys_after))
+            raise ValueError(
+                f"anonymization altered parameter key names, e.g. {lost[:5]}; "
+                f"a swept value most likely matched a field name"
+            )
 
     @staticmethod
     def anonymize_twix_vd(fin: IO, fout: IO, meta_only: bool = False) -> str | dict:
